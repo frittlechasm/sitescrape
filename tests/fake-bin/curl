@@ -1,11 +1,19 @@
 #!/bin/bash
 
 url=""
+outputFile=""
+writeOut=""
+httpStatus=200
 for argument in "$@"; do
-  case "$argument" in
-    -*) ;;
-    *) url="$argument" ;;
+  printf '%s\n' "$argument" >> "$TEST_STATE_DIR/curl-arguments-$$"
+done
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output) shift; outputFile="$1" ;;
+    --write-out) shift; writeOut="$1" ;;
+    http://*|https://*) url="$1" ;;
   esac
+  shift
 done
 
 if [ -z "$url" ] || [ -z "$TEST_FIXTURE_DIR" ] || [ -z "$TEST_STATE_DIR" ] || [ -z "$TEST_BASE_URL" ]; then
@@ -81,28 +89,85 @@ function renderLargeMixedSitemap() {
   printf '%s\n' '</urlset>'
 }
 
-logCall || exit 1
-remainder="${url#*://}"
-path="/${remainder#*/}"
+function respond() {
+  local remainder="${url#*://}"
+  local path
+  path="/${remainder#*/}"
 
-case "$path" in
+case "${path%%\?*}" in
   /flat) renderFixture flat.xml ;;
   /index) renderFixture nested-index.xml ;;
   /child) renderFixture child.xml ;;
   /namespace-gzip) renderFixture namespace-image.xml | gzip -c ;;
   /batch-index) renderFixture batch-index.xml ;;
   /large-mixed) renderLargeMixedSitemap ;;
-  /unsafe-page) printf '%s\n' "<?xml version=\"1.0\"?><urlset><url><loc>$TEST_BASE_URL/replacement</loc></url><url><loc>https://user:pass@${TEST_BASE_URL#*://}/private</loc></url></urlset>" ;;
+  /unsafe-page) printf '%s\n' "<?xml version=\"1.0\"?><urlset><url><loc>$TEST_BASE_URL/replacement</loc></url><url><loc>https://fixture-user@${TEST_BASE_URL#*://}/private</loc></url></urlset>" ;;
   /slow-[1-6]) renderSlowSitemap "${path#/slow-}" ;;
   /empty) renderFixture empty.xml ;;
   /doctype) renderFixture unsafe-doctype.xml ;;
+  /ebcdic-doctype) cat "$TEST_FIXTURE_DIR/unsafe-doctype-ibm037.xml" ;;
+  /utf7-doctype) cat "$TEST_FIXTURE_DIR/unsafe-doctype-utf7.xml" ;;
+  /utf7-padded-doctype)
+    printf '<?xml version="1.0" encoding="UTF-7"?><!--%05000d-->' 0
+    printf '+ADw-!DOCTYPE urlset [<!ENTITY marker "synthetic-fixture-marker">]><urlset/>\n'
+    ;;
+  /bom) printf '\357\273\277'; renderFixture flat.xml ;;
+  /bom-no-declaration) printf '\357\273\277<urlset/>\n' ;;
+  /spaced-page) printf '<urlset><url><loc>%s/page name</loc></url></urlset>\n' "$TEST_BASE_URL" ;;
   /malformed) renderFixture malformed.xml ;;
   /html) printf '%s\n' '<html><body>not a sitemap</body></html>' ;;
   /corrupt-gzip) printf '\037\213\010\000' ;;
   /utf16) printf '\377\376<\000?\000x\000' ;;
   /failure) exit 22 ;;
+  /nested-destination)
+    printf '<sitemapindex><sitemap><loc>%s</loc></sitemap></sitemapindex>\n' "$TEST_NESTED_URL"
+    ;;
+  /redirect)
+    # A 302 can carry valid XML; it must still be rejected without a second request.
+    renderFixture flat.xml
+    ;;
+  /too-large) printf '<urlset><!--%08192d--></urlset>\n' 0 ;;
+  /gzip-bomb) printf '<urlset><!--%08192d--></urlset>\n' 0 | gzip -c ;;
+  /nested-gzip)
+    # The inner document is large, but its serialization drops padding in the tag.
+    printf '<urlset><url%8192s><loc>%s/page</loc></url></urlset>\n' '' "$TEST_BASE_URL" | gzip -c | gzip -c
+    ;;
+  /padded) printf '<urlset><!--%0900d--></urlset>\n' 0 ;;
+  /wide)
+    awk -v base="$TEST_BASE_URL" 'BEGIN {
+      print "<sitemapindex>";
+      for (i=0; i<9; i++) printf "<sitemap><loc>%s/empty?%d</loc></sitemap>\n", base, i;
+      print "</sitemapindex>"
+    }'
+    ;;
+  /deep-*)
+    printf '<sitemapindex><sitemap><loc>%s/deep-%s</loc></sitemap></sitemapindex>\n' \
+      "$TEST_BASE_URL" "$((${path#/deep-} + 1))"
+    ;;
+  /many-locations)
+    awk -v base="$TEST_BASE_URL" 'BEGIN {
+      print "<urlset>";
+      for (i=0; i<50001; i++) printf "<url><loc>%s/x</loc></url>\n", base;
+      print "</urlset>"
+    }'
+    ;;
+  /long-location)
+    printf '<urlset><url><loc>%s/%02049d</loc></url></urlset>\n' "$TEST_BASE_URL" 0
+    ;;
   *)
     echo "No fake curl response for $url" >&2
     exit 22
     ;;
 esac
+}
+
+logCall || exit 1
+case "$url" in */redirect) httpStatus=302 ;; esac
+if [ -n "$outputFile" ]; then
+  respond > "$outputFile" || exit 1
+else
+  respond || exit 1
+fi
+if [ "$writeOut" = '%{http_code}' ]; then
+  printf '%s' "$httpStatus"
+fi

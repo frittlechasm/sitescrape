@@ -2,13 +2,15 @@
 
 outputFile=""
 sourceUrl=""
+writeOut=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -o)
+    -o|--output)
       shift
       outputFile="${1:-}"
       ;;
+    --write-out) shift; writeOut="$1" ;;
     http://*|https://*) sourceUrl="$1" ;;
   esac
   shift
@@ -18,6 +20,13 @@ done
 
 if [ -n "${TEST_INSTALL_CURL_LOG:-}" ]; then
   printf "%s\n" "$sourceUrl" >> "$TEST_INSTALL_CURL_LOG"
+fi
+
+if [ "$writeOut" = '%{redirect_url}' ]; then
+  [ "${TEST_INSTALL_RELEASE_API_FAIL:-0}" -ne 1 ] || exit 22
+  printf '%s%s' "${TEST_INSTALL_RELEASE_PREFIX:-https://github.com/frittlechasm/sitescrape/releases/tag/}" \
+    "${TEST_INSTALL_RELEASE_TAG:-v9.8.7}"
+  exit 0
 fi
 
 if [ "$sourceUrl" = "${TEST_INSTALL_RELEASE_API_URL:-}" ]; then
@@ -33,5 +42,13 @@ if [ "$sourceUrl" = "${TEST_INSTALL_RELEASE_API_URL:-}" ]; then
 fi
 
 [ -n "$outputFile" ] || exit 1
+case "$sourceUrl" in
+  */sitescrape)
+    if [ -n "${TEST_INSTALL_PAYLOAD:-}" ]; then
+      cp "$TEST_INSTALL_PAYLOAD" "$outputFile"
+      exit $?
+    fi
+    ;;
+esac
 [ -f "${TEST_INSTALL_SOURCE:-}" ] || exit 1
 cp "$TEST_INSTALL_SOURCE" "$outputFile"

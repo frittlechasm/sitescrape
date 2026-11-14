@@ -35,7 +35,8 @@ function beginCase() {
   TEST_OUTPUT_DIR="/tmp/site/$TEST_DOMAIN"
   TEST_STATE_DIR="$testRoot/$name"
   TEST_FIXTURE_DIR="$fixtureDir"
-  mkdir -p "$TEST_STATE_DIR/active"
+  TEST_CLI="${SITESCRAPE_TEST_CLI:-$repoDir/sitescrape}"
+  mkdir -p "$TEST_STATE_DIR/active" "$TEST_STATE_DIR/home"
   : > "$TEST_STATE_DIR/calls"
   printf "0\n" > "$TEST_STATE_DIR/max-active"
   printf "%s\n" "$TEST_OUTPUT_DIR" >> "$testRoot/output-dirs"
@@ -43,7 +44,7 @@ function beginCase() {
 }
 
 function runCli() {
-  if PATH="$fakeBin:$PATH" "$repoDir/sitescrape" "$@" \
+  if HOME="$TEST_STATE_DIR/home" PATH="$fakeBin:$PATH" "$TEST_CLI" "$@" \
     > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
     CLI_STATUS=0
   else
@@ -229,7 +230,7 @@ function testUnsafeUrls() {
   runCli "ftp://$TEST_DOMAIN/flat"
   assertNotEqual 0 "$CLI_STATUS" "unsupported scheme status" || return 1
 
-  runCli "https://user:pass@$TEST_DOMAIN/flat"
+  runCli "https://fixture-user@$TEST_DOMAIN/flat"
   assertNotEqual 0 "$CLI_STATUS" "credential URL status" || return 1
 
   assertEqual 0 "$(wc -l < "$TEST_STATE_DIR/calls" | tr -d ' ')" "unsafe URL fetch count" || return 1
@@ -309,7 +310,7 @@ function testUnsafeDocumentsPreserveSnapshot() {
   assertEqual 0 "$CLI_STATUS" "unsafe test seed status" || return 1
   previousChecksum="$(checksum "$TEST_OUTPUT_DIR/urls.txt")"
 
-  for path in corrupt-gzip doctype utf16 malformed html; do
+  for path in corrupt-gzip doctype ebcdic-doctype utf7-doctype utf7-padded-doctype utf16 malformed html; do
     runCli "$TEST_BASE_URL/$path"
     assertNotEqual 0 "$CLI_STATUS" "$path status" || return 1
     assertEqual "$previousChecksum" "$(checksum "$TEST_OUTPUT_DIR/urls.txt")" "snapshot after $path" || return 1
@@ -321,6 +322,16 @@ function testEmptySitemap() {
   runCli "$TEST_BASE_URL/empty"
   assertEqual 0 "$CLI_STATUS" "empty sitemap status" || return 1
   assertEqual 1 "$(fileCount "$TEST_OUTPUT_DIR" '*.xml')" "empty sitemap file count" || return 1
+  assertNoFile "$TEST_OUTPUT_DIR/urls.txt"
+}
+
+function testUtf8Bom() {
+  beginCase bom
+  runCli "$TEST_BASE_URL/bom"
+  assertEqual 0 "$CLI_STATUS" "UTF-8 BOM with declaration status" || return 1
+  assertEqual "$TEST_BASE_URL/one" "$(sed -n '1p' "$TEST_OUTPUT_DIR/urls.txt")" "BOM sitemap URL" || return 1
+  runCli "$TEST_BASE_URL/bom-no-declaration"
+  assertEqual 0 "$CLI_STATUS" "UTF-8 BOM without declaration status" || return 1
   assertNoFile "$TEST_OUTPUT_DIR/urls.txt"
 }
 
@@ -352,7 +363,116 @@ function testMissingDependency() {
     CLI_STATUS=$?
   fi
   assertNotEqual 0 "$CLI_STATUS" "missing dependency status" || return 1
-  assertContains "Missing required command: xsltproc" "$TEST_STATE_DIR/stderr"
+  assertContains "Missing required command: xsltproc" "$TEST_STATE_DIR/stderr" || return 1
+  ln -s "$(command -v xsltproc)" "$dependencyBin/xsltproc"
+  if PATH="$dependencyBin" "$repoDir/sitescrape" "$TEST_BASE_URL/flat" \
+    > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
+    CLI_STATUS=0
+  else
+    CLI_STATUS=$?
+  fi
+  assertNotEqual 0 "$CLI_STATUS" "missing XML normalizer status" || return 1
+  assertContains "Missing required command: xmllint" "$TEST_STATE_DIR/stderr"
+}
+
+function testDestinationBoundaries() {
+  local destination
+  local previousChecksum
+
+  beginCase destinations
+  runCli "$TEST_BASE_URL/flat"
+  assertEqual 0 "$CLI_STATUS" "boundary seed status" || return 1
+  previousChecksum="$(checksum "$TEST_OUTPUT_DIR/urls.txt")"
+  for destination in 'http://127.0.0.1:65532/empty' 'https://other.example.test/empty' \
+    "http://$TEST_DOMAIN/empty" "https://$TEST_DOMAIN:443/empty" \
+    "https://$TEST_DOMAIN.evil.example.test/empty" 'ftp://other.example.test/empty'; do
+    : > "$TEST_STATE_DIR/calls"
+    export TEST_NESTED_URL="$destination"
+    runCli "$TEST_BASE_URL/nested-destination"
+    assertNotEqual 0 "$CLI_STATUS" "cross-origin child status" || return 1
+    assertEqual 1 "$(wc -l < "$TEST_STATE_DIR/calls" | tr -d ' ')" "boundary request count" || return 1
+    assertEqual "$previousChecksum" "$(checksum "$TEST_OUTPUT_DIR/urls.txt")" "boundary snapshot" || return 1
+  done
+  : > "$TEST_STATE_DIR/calls"
+  runCli "$TEST_BASE_URL/redirect"
+  assertNotEqual 0 "$CLI_STATUS" "redirect with XML body status" || return 1
+  assertEqual 1 "$(wc -l < "$TEST_STATE_DIR/calls" | tr -d ' ')" "redirect request count" || return 1
+  assertEqual "$previousChecksum" "$(checksum "$TEST_OUTPUT_DIR/urls.txt")" "redirect snapshot" || return 1
+  # Check the transport contract as well as the fake responses.
+  if grep -E -- '\-fsSL|^--location$|^-L$' "$TEST_STATE_DIR"/curl-arguments-* >/dev/null; then
+    echo "    sitemap transport follows redirects" >&2
+    return 1
+  fi
+  assertContains '=http,https' "$(find "$TEST_STATE_DIR" -name 'curl-arguments-*' -print -quit)"
+}
+
+function testResourceLimits() {
+  local path
+  local previousChecksum
+
+  beginCase limits
+  # Exercise the real controls with small budgets instead of creating large artifacts.
+  TEST_CLI="$TEST_STATE_DIR/sitescrape"
+  sed -e 's/^maxFileKiB=10240$/maxFileKiB=4/' \
+    -e 's/^maxSitemaps=256$/maxSitemaps=8/' -e 's/^maxDepth=10$/maxDepth=3/' \
+    -e 's/^maxTotalBytes=104857600$/maxTotalBytes=1500/' \
+    "${SITESCRAPE_TEST_CLI:-$repoDir/sitescrape}" > "$TEST_CLI"
+  chmod +x "$TEST_CLI"
+  runCli "$TEST_BASE_URL/flat"
+  assertEqual 0 "$CLI_STATUS" "limit seed status" || return 1
+  previousChecksum="$(checksum "$TEST_OUTPUT_DIR/urls.txt")"
+  for path in too-large gzip-bomb nested-gzip wide deep-0; do
+    runCli "$TEST_BASE_URL/$path"
+    assertNotEqual 0 "$CLI_STATUS" "$path limit status" || return 1
+    case "$path" in
+      gzip-bomb) assertContains 'Unable to decompress sitemap' "$TEST_STATE_DIR/stderr" || return 1 ;;
+      nested-gzip) assertContains 'Unsupported sitemap document' "$TEST_STATE_DIR/stderr" || return 1 ;;
+      wide|deep-0) assertContains 'Sitemap discovery limit exceeded' "$TEST_STATE_DIR/stderr" || return 1 ;;
+    esac
+    assertEqual "$previousChecksum" "$(checksum "$TEST_OUTPUT_DIR/urls.txt")" "$path snapshot" || return 1
+  done
+  runCli "$TEST_BASE_URL/padded" "$TEST_BASE_URL/padded?second"
+  assertNotEqual 0 "$CLI_STATUS" "aggregate byte status" || return 1
+  assertContains 'Total sitemap byte limit exceeded' "$TEST_STATE_DIR/stderr" || return 1
+  sed 's/^maxLocations=100000$/maxLocations=3/' "$TEST_CLI" > "$TEST_CLI.next"
+  mv "$TEST_CLI.next" "$TEST_CLI"
+  chmod +x "$TEST_CLI"
+  runCli "$TEST_BASE_URL/flat" "$TEST_BASE_URL/flat?second"
+  assertNotEqual 0 "$CLI_STATUS" "aggregate location status" || return 1
+  assertContains 'Total location limit exceeded' "$TEST_STATE_DIR/stderr" || return 1
+  assertEqual "$previousChecksum" "$(checksum "$TEST_OUTPUT_DIR/urls.txt")" "aggregate limit snapshot"
+}
+
+function testExplicitCrossOriginInput() {
+  beginCase explicit-origin
+  export TEST_NESTED_URL="https://www.$TEST_DOMAIN/empty"
+  runCli "$TEST_BASE_URL/nested-destination" "$TEST_NESTED_URL"
+  assertEqual 0 "$CLI_STATUS" "explicit cross-origin input status" || return 1
+  assertEqual 2 "$(wc -l < "$TEST_STATE_DIR/calls" | tr -d ' ')" "explicit input fetch count"
+}
+
+function testLargeLogAndPageSpaces() {
+  beginCase large-log
+  # Sparse test-owned log: exceeding the worker file cap must not prevent logging.
+  dd if=/dev/zero of="$TEST_STATE_DIR/stdout" bs=1024 count=0 seek=11264 2>/dev/null || return 1
+  if HOME="$TEST_STATE_DIR/home" PATH="$fakeBin:$PATH" "$TEST_CLI" "$TEST_BASE_URL/spaced-page" \
+    >> "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
+    CLI_STATUS=0
+  else
+    CLI_STATUS=$?
+  fi
+  assertEqual 0 "$CLI_STATUS" "large log status" || return 1
+  assertEqual "$TEST_BASE_URL/page name" "$(cat "$TEST_OUTPUT_DIR/urls.txt")" "unfetched page path space"
+}
+
+function testParserLimits() {
+  local path
+  beginCase parser-limits
+  for path in many-locations long-location; do
+    runCli "$TEST_BASE_URL/$path"
+    assertNotEqual 0 "$CLI_STATUS" "$path status" || return 1
+    assertNoFile "$TEST_OUTPUT_DIR/urls.txt" || return 1
+  done
 }
 
 function testUpdate() {
@@ -374,8 +494,10 @@ echo "updated sitescrape"
 REPLACEMENT
 
   if TEST_INSTALL_SOURCE="$repoDir/install.sh" \
+    TEST_INSTALL_PAYLOAD="$replacement" \
     TEST_INSTALL_CURL_LOG="$TEST_STATE_DIR/download-url" \
     SITESCRAPE_INSTALL_SOURCE="$replacement" \
+    HOME="$TEST_STATE_DIR/home" \
     PATH="$dependencyBin:$installBin:$PATH" \
     "$installBin/sitescrape" update \
     > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
@@ -390,8 +512,13 @@ REPLACEMENT
     return 1
   fi
   assertExecutable "$installBin/sitescrape" || return 1
-  assertEqual "https://raw.githubusercontent.com/frittlechasm/sitescrape/main/install.sh" \
-    "$(sed -n '1p' "$TEST_STATE_DIR/download-url")" "update installer URL" || return 1
+  assertEqual "https://github.com/frittlechasm/sitescrape/releases/latest" \
+    "$(sed -n '1p' "$TEST_STATE_DIR/download-url")" "update release lookup" || return 1
+  assertEqual "https://raw.githubusercontent.com/frittlechasm/sitescrape/v9.8.7/install.sh" \
+    "$(sed -n '2p' "$TEST_STATE_DIR/download-url")" "pinned update installer URL" || return 1
+  assertEqual "https://raw.githubusercontent.com/frittlechasm/sitescrape/v9.8.7/sitescrape" \
+    "$(sed -n '3p' "$TEST_STATE_DIR/download-url")" "pinned update payload URL" || return 1
+  assertEqual 3 "$(wc -l < "$TEST_STATE_DIR/download-url" | tr -d ' ')" "update request count" || return 1
   assertContains "sitescrape is up to date." "$TEST_STATE_DIR/stdout"
 }
 
@@ -413,6 +540,7 @@ function testUpdateRejectsInvalidInstaller() {
   previousChecksum="$(checksum "$installBin/sitescrape")"
 
   if TEST_INSTALL_SOURCE="$invalidInstaller" \
+    HOME="$TEST_STATE_DIR/home" \
     PATH="$dependencyBin:$installBin:$PATH" \
     "$installBin/sitescrape" update \
     > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
@@ -426,6 +554,47 @@ function testUpdateRejectsInvalidInstaller() {
   assertContains "Downloaded sitescrape installer failed validation" "$TEST_STATE_DIR/stderr"
 }
 
+function testUpdateRejectsUnresolvedRelease() {
+  local installBin
+  local dependencyBin
+  local previousChecksum
+  local scenario
+  local TEST_INSTALL_RELEASE_API_FAIL
+  local TEST_INSTALL_RELEASE_TAG
+  local TEST_INSTALL_RELEASE_PREFIX
+
+  beginCase update-release-failure
+  dependencyBin="$TEST_STATE_DIR/dependencies"
+  installBin="$TEST_STATE_DIR/bin"
+  mkdir "$dependencyBin" "$installBin"
+  ln -s "$fakeBin/install-curl" "$dependencyBin/curl"
+  cp "$repoDir/sitescrape" "$installBin/sitescrape"
+  chmod +x "$installBin/sitescrape"
+  previousChecksum="$(checksum "$installBin/sitescrape")"
+  for scenario in lookup-failure invalid-tag foreign-release; do
+    TEST_INSTALL_RELEASE_API_FAIL=0
+    TEST_INSTALL_RELEASE_TAG=v9.8.7
+    TEST_INSTALL_RELEASE_PREFIX=https://github.com/frittlechasm/sitescrape/releases/tag/
+    case "$scenario" in
+      lookup-failure) TEST_INSTALL_RELEASE_API_FAIL=1 ;;
+      invalid-tag) TEST_INSTALL_RELEASE_TAG=main ;;
+      foreign-release) TEST_INSTALL_RELEASE_PREFIX=https://other.example.test/releases/tag/ ;;
+    esac
+    : > "$TEST_STATE_DIR/download-url"
+    if TEST_INSTALL_RELEASE_API_FAIL="$TEST_INSTALL_RELEASE_API_FAIL" \
+      TEST_INSTALL_RELEASE_TAG="$TEST_INSTALL_RELEASE_TAG" \
+      TEST_INSTALL_RELEASE_PREFIX="$TEST_INSTALL_RELEASE_PREFIX" \
+      TEST_INSTALL_CURL_LOG="$TEST_STATE_DIR/download-url" \
+      HOME="$TEST_STATE_DIR/home" PATH="$dependencyBin:$installBin:$PATH" \
+      "$installBin/sitescrape" update > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
+      echo "    update unexpectedly accepted $scenario" >&2
+      return 1
+    fi
+    assertEqual "$previousChecksum" "$(checksum "$installBin/sitescrape")" "$scenario executable" || return 1
+    assertEqual 1 "$(wc -l < "$TEST_STATE_DIR/download-url" | tr -d ' ')" "$scenario request count" || return 1
+  done
+}
+
 function testInstaller() {
   local installBin
 
@@ -433,7 +602,7 @@ function testInstaller() {
   installBin="$TEST_STATE_DIR/bin"
   mkdir "$installBin"
 
-  if PATH="$installBin:$PATH" "$repoDir/install.sh" --source "$repoDir/sitescrape" --bin-dir "$installBin" \
+  if HOME="$TEST_STATE_DIR/home" PATH="$installBin:$PATH" "$repoDir/install.sh" --source "$repoDir/sitescrape" --bin-dir "$installBin" \
     > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
     CLI_STATUS=0
   else
@@ -459,7 +628,7 @@ function testInstaller() {
   assertEqual 0 "$CLI_STATUS" "installed CLI status" || return 1
   assertEqual "$TEST_BASE_URL/one" "$(sed -n '1p' "$TEST_OUTPUT_DIR/urls.txt")" "installed CLI output" || return 1
 
-  if PATH="$installBin:$PATH" "$repoDir/install.sh" --source "$repoDir/sitescrape" --bin-dir "$installBin" \
+  if HOME="$TEST_STATE_DIR/home" PATH="$installBin:$PATH" "$repoDir/install.sh" --source "$repoDir/sitescrape" --bin-dir "$installBin" \
     > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
     CLI_STATUS=0
   else
@@ -473,7 +642,7 @@ function testInstallerRequiresPath() {
 
   beginCase installer-path
   installHome="$TEST_STATE_DIR/home"
-  mkdir "$installHome"
+  mkdir -p "$installHome"
 
   if HOME="$installHome" "$repoDir/install.sh" --source "$repoDir/sitescrape" \
     > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
@@ -493,7 +662,7 @@ function testInstallerHonorsExplicitDirectory() {
   beginCase installer-explicit
   installBin="$TEST_STATE_DIR/bin"
 
-  if "$repoDir/install.sh" --source "$repoDir/sitescrape" --bin-dir "$installBin" \
+  if HOME="$TEST_STATE_DIR/home" "$repoDir/install.sh" --source "$repoDir/sitescrape" --bin-dir "$installBin" \
     > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
     CLI_STATUS=0
   else
@@ -519,7 +688,7 @@ function testInstallerMissingDependencies() {
     ln -s "$(command -v "$dependency")" "$dependencyBin/$dependency"
   done
 
-  if PATH="$dependencyBin:$installBin" /bin/bash "$repoDir/install.sh" --source "$repoDir/sitescrape" --bin-dir "$installBin" \
+  if HOME="$TEST_STATE_DIR/home" PATH="$dependencyBin:$installBin" /bin/bash "$repoDir/install.sh" --source "$repoDir/sitescrape" --bin-dir "$installBin" \
     > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
     CLI_STATUS=0
   else
@@ -527,7 +696,7 @@ function testInstallerMissingDependencies() {
   fi
 
   assertNotEqual 0 "$CLI_STATUS" "installer dependency status" || return 1
-  assertContains "Missing required commands: curl xsltproc" "$TEST_STATE_DIR/stderr" || return 1
+  assertContains "Missing required commands: curl xsltproc xmllint" "$TEST_STATE_DIR/stderr" || return 1
   assertContains "Install the missing dependencies" "$TEST_STATE_DIR/stderr" || return 1
   assertNoFile "$installBin/sitescrape"
 }
@@ -590,6 +759,7 @@ function testInstallerPreservesExistingOnReleaseApiFailure() {
     TEST_INSTALL_CURL_LOG="$TEST_STATE_DIR/download-url" \
     TEST_INSTALL_RELEASE_API_URL="$expectedApiUrl" \
     TEST_INSTALL_RELEASE_API_FAIL=1 \
+    HOME="$TEST_STATE_DIR/home" \
     PATH="$dependencyBin:$installBin:$PATH" \
     /bin/bash -s -- --bin-dir "$installBin" < "$repoDir/install.sh" \
     > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
@@ -625,6 +795,7 @@ function testInstallerRejectsInvalidReleaseTag() {
     TEST_INSTALL_CURL_LOG="$TEST_STATE_DIR/download-url" \
     TEST_INSTALL_RELEASE_API_URL="$expectedApiUrl" \
     TEST_INSTALL_RELEASE_TAG="not-a-version" \
+    HOME="$TEST_STATE_DIR/home" \
     PATH="$dependencyBin:$installBin:$PATH" \
     /bin/bash -s -- --bin-dir "$installBin" < "$repoDir/install.sh" \
     > "$TEST_STATE_DIR/stdout" 2> "$TEST_STATE_DIR/stderr"; then
@@ -665,10 +836,17 @@ runTest "large mixed-domain URL ordering and duplicates" testLargeMixedDomainUrl
 runTest "unsafe page URL preserves snapshot" testUnsafePageUrlPreservesSnapshot
 runTest "unsafe document rejection" testUnsafeDocumentsPreserveSnapshot
 runTest "empty sitemap" testEmptySitemap
+runTest "UTF-8 byte-order marks" testUtf8Bom
 runTest "five-worker concurrency limit" testConcurrencyLimit
 runTest "missing dependency" testMissingDependency
+runTest "nested destination and redirect boundaries" testDestinationBoundaries
+runTest "fetch, gzip and discovery budgets" testResourceLimits
+runTest "explicit cross-origin sitemap input" testExplicitCrossOriginInput
+runTest "large log and page path spaces" testLargeLogAndPageSpaces
+runTest "parser location limits" testParserLimits
 runTest "self-update" testUpdate
 runTest "invalid update installer" testUpdateRejectsInvalidInstaller
+runTest "update rejects failed or untrusted release selection" testUpdateRejectsUnresolvedRelease
 runTest "installer" testInstaller
 runTest "installer requires a PATH directory" testInstallerRequiresPath
 runTest "installer honors an explicit directory" testInstallerHonorsExplicitDirectory

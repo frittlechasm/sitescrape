@@ -1,7 +1,26 @@
 #!/bin/bash
 # Download sitemaps and write page URLs under /tmp/site/<domain>/.
 
-SITESCRAPE_UPDATE_INSTALLER_URL="${SITESCRAPE_UPDATE_INSTALLER_URL:-https://raw.githubusercontent.com/frittlechasm/sitescrape/main/install.sh}"
+# Fixed bounds apply to every worker, including gzip and XML processing.
+maxFileKiB=10240
+maxSitemaps=256
+maxDepth=10
+maxTotalBytes=104857600
+maxLocations=100000
+
+function latestReleaseTag() {
+  local releaseUrl
+  local tag
+  releaseUrl="$(curl -q -fgsS --proto '=https' --connect-timeout 10 --max-time 30 \
+    --head --output /dev/null --write-out '%{redirect_url}' \
+    https://github.com/frittlechasm/sitescrape/releases/latest)" || return 1
+  tag="${releaseUrl#https://github.com/frittlechasm/sitescrape/releases/tag/}"
+  if [ "$tag" = "$releaseUrl" ] || ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo "Latest sitescrape release has an invalid or missing tag" >&2
+    return 1
+  fi
+  printf '%s\n' "$tag"
+}
 
 function updateSitescrape() {
   local commandPath="$0"
@@ -9,6 +28,7 @@ function updateSitescrape() {
   local executableName
   local status=0
   local updateInstaller
+  local latestTag
 
   if [ "$#" -ne 0 ]; then
     echo "Usage: sitescrape update" >&2
@@ -46,13 +66,18 @@ function updateSitescrape() {
   trap 'rm -f "$updateInstaller"' EXIT
 
   echo "Checking for the latest sitescrape release..."
-  if ! curl -fsSL "$SITESCRAPE_UPDATE_INSTALLER_URL" -o "$updateInstaller"; then
+  if ! latestTag="$(latestReleaseTag)"; then
+    echo "Unable to determine the latest sitescrape release" >&2
+    status=1
+  elif ! (ulimit -f 1024 && curl -q -fgsS --proto '=https' --connect-timeout 10 --max-time 30 \
+    "https://raw.githubusercontent.com/frittlechasm/sitescrape/$latestTag/install.sh" -o "$updateInstaller"); then
     echo "Unable to download the sitescrape installer" >&2
     status=1
   elif [ ! -s "$updateInstaller" ] || ! "$BASH" -n "$updateInstaller"; then
     echo "Downloaded sitescrape installer failed validation" >&2
     status=1
-  elif ! "$BASH" "$updateInstaller" --bin-dir "$executableDir"; then
+  elif ! "$BASH" "$updateInstaller" --bin-dir "$executableDir" \
+    --source "https://raw.githubusercontent.com/frittlechasm/sitescrape/$latestTag/sitescrape"; then
     echo "Unable to update sitescrape" >&2
     status=1
   else
@@ -97,7 +122,12 @@ function publishSnapshots() {
 function setUrlDir() {
   local url="$1"
   local authority
+  local LC_ALL=C
 
+  if [ "${#url}" -gt 2048 ]; then
+    echo "URL exceeds 2048 bytes" >&2
+    return 1
+  fi
   case "$url" in
     http://*) authority="${url#http://}" ;;
     https://*) authority="${url#https://}" ;;
@@ -115,6 +145,7 @@ function setUrlDir() {
       ;;
   esac
 
+  urlOrigin="${url%%://*}://$authority"
   urlDir="${authority#www.}"
   case "$urlDir" in
     ""|"."|".."|*/*|*[[:space:]]*)
@@ -124,13 +155,55 @@ function setUrlDir() {
   esac
 }
 
+# Deduplicate before queueing so repeated locations cannot grow the queue.
+function enqueueSitemap() {
+  local url="$1"
+  local depth="$2"
+  local parentOrigin="$3"
+  local urlDir
+  local urlOrigin
+
+  case "$url" in
+    *[[:space:][:cntrl:]]*)
+      echo "Sitemap URL contains whitespace or control characters" >&2
+      return 1
+      ;;
+  esac
+  setUrlDir "$url" || return 1
+  # Already approved inputs need no new request, even when another index lists them.
+  if grep -Fqx -- "$url" "$seenFile"; then
+    return 0
+  fi
+  if [ -n "$parentOrigin" ] && [ "$urlOrigin" != "$parentOrigin" ]; then
+    echo "Nested sitemap must use the parent origin: $parentOrigin" >&2
+    return 1
+  fi
+  if [ "${#queue[@]}" -ge "$maxSitemaps" ] || [ "$depth" -gt "$maxDepth" ]; then
+    echo "Sitemap discovery limit exceeded" >&2
+    return 1
+  fi
+  printf '%s\n' "$url" >> "$seenFile" || return 1
+  queue+=("$url")
+  queueDepths+=("$depth")
+}
+
 function mergeResultFile() {
   local documentType
+  local documentBytes
+  local parentOrigin="$2"
+  local depth="$3"
   local url
   local urlDir
+  local urlOrigin
   local outputDir
 
   {
+    IFS= read -r documentBytes || return 1
+    totalBytes=$((totalBytes + documentBytes))
+    if [ "$totalBytes" -gt "$maxTotalBytes" ]; then
+      echo "Total sitemap byte limit exceeded" >&2
+      return 1
+    fi
     IFS= read -r documentType || return 1
     case "$documentType" in
       sitemapindex|urlset) ;;
@@ -139,8 +212,13 @@ function mergeResultFile() {
 
     while IFS= read -r url; do
       [ -z "$url" ] && continue
+      totalLocations=$((totalLocations + 1))
+      if [ "$totalLocations" -gt "$maxLocations" ]; then
+        echo "Total location limit exceeded" >&2
+        return 1
+      fi
       if [ "$documentType" = "sitemapindex" ]; then
-        queue+=("$url")
+        enqueueSitemap "$url" "$((depth + 1))" "$parentOrigin" || return 1
       else
         setUrlDir "$url" || return 1
         outputDir="$runDir/$urlDir"
@@ -154,7 +232,7 @@ function mergeResultFile() {
 }
 
 # Fetch a sitemap and write its document type and locations to a result file.
-function processSitemap() {
+function processSitemap() (
    local url="$1"
    local resultFile="$2"
    local stylesheetFile="$3"
@@ -163,7 +241,12 @@ function processSitemap() {
    local file
    local tempFile
    local decompressedFile
+   local normalizedFile
    local fileHeader
+   local httpStatus
+   local urlOrigin
+
+   ulimit -t 30 && ulimit -c 0 || return 1
 
    setUrlDir "$url" || return 1
    outputDir="$runDir/$urlDir"
@@ -173,7 +256,16 @@ function processSitemap() {
    mkdir -p "$outputDir" || return 1
    tempFile="$(mktemp "$outputDir/.sitemap.XXXXXX")" || return 1
    echo "Fetching URLs from site-map: $url"
-   curl -fsSL "$url" > "$tempFile" || return 1
+   # Apply the write cap after logging, so an existing large stdout log still works.
+   # RLIMIT_FSIZE also bounds unknown-length transfers on older curl versions.
+   ulimit -f "$maxFileKiB" || return 1
+   httpStatus="$(curl -q -fgsS --proto '=http,https' --connect-timeout 10 --max-time 60 \
+     --speed-limit 1024 --speed-time 15 --max-filesize "$((maxFileKiB * 1024))" \
+     --output "$tempFile" --write-out '%{http_code}' --url "$url")" || return 1
+   case "$httpStatus" in
+     2[0-9][0-9]) ;;
+     *) echo "Sitemap requires a successful response without redirects" >&2; return 1 ;;
+   esac
 
    fileHeader="$(LC_ALL=C od -An -t x1 -N 4 "$tempFile")" || return 1
    fileHeader="${fileHeader//[[:space:]]/}"
@@ -200,13 +292,27 @@ function processSitemap() {
      return 1
    fi
 
-   if ! xsltproc --nonet "$stylesheetFile" "$tempFile" > "$resultFile"; then
+   normalizedFile="$(mktemp "$outputDir/.sitemap.XXXXXX")" || return 1
+   # Parse bounded bytes directly: libxml2's file loader can decompress again.
+   # Normalize to UTF-8 while preserving entity references without loading them.
+   # Check the UTF-8 serialization before the XSLT parser can expand any entities.
+   if ! xmllint --memory --nonet --nocatalogs --noenc --encode UTF-8 "$tempFile" > "$normalizedFile"; then
+     echo "Unsupported sitemap document: $url" >&2
+     return 1
+   fi
+   if LC_ALL=C grep -q '<!DOCTYPE' "$normalizedFile"; then
+     echo "Sitemap DOCTYPE is not supported: $url" >&2
+     return 1
+   fi
+   wc -c < "$tempFile" > "$resultFile" || return 1
+   if ! xsltproc --nonet "$stylesheetFile" "$normalizedFile" >> "$resultFile"; then
      echo "Unsupported sitemap document: $url" >&2
      return 1
    fi
 
+   rm "$normalizedFile" || return 1
    mv "$tempFile" "$outputDir/$file" || return 1
-}
+)
 
 if [ "${1:-}" = "update" ]; then
   shift
@@ -214,7 +320,7 @@ if [ "${1:-}" = "update" ]; then
   exit $?
 fi
 
-for dependency in curl gzip od xsltproc; do
+for dependency in curl gzip od xsltproc xmllint; do
   if ! command -v "$dependency" >/dev/null 2>&1; then
     echo "Missing required command: $dependency" >&2
     exit 1
@@ -239,16 +345,23 @@ runDir="$(mktemp -d /tmp/sitescrape.XXXXXX)" || {
 seenFile="$runDir/.seen-sitemaps"
 stylesheetFile="$runDir/.sitemap-locations.xsl"
 trap 'find "$runDir" -depth -delete' EXIT
+: > "$seenFile" || exit 1
 if ! cat > "$stylesheetFile" <<'XSL'
 <?xml version="1.0" encoding="UTF-8"?>
 <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
   <xsl:output method="text" encoding="UTF-8"/>
   <xsl:strip-space elements="*"/>
   <xsl:template match="/">
+    <xsl:if test="count(/*/*[local-name() = 'url' or local-name() = 'sitemap']/*[local-name() = 'loc']) &gt; 50000">
+      <xsl:message terminate="yes">Sitemap exceeds 50000 locations</xsl:message>
+    </xsl:if>
     <xsl:choose>
       <xsl:when test="local-name(/*) = 'sitemapindex'">
         <xsl:text>sitemapindex&#10;</xsl:text>
         <xsl:for-each select="/*[local-name() = 'sitemapindex']/*[local-name() = 'sitemap']/*[local-name() = 'loc']">
+          <xsl:if test="string-length(normalize-space(.)) &gt; 2048">
+            <xsl:message terminate="yes">Sitemap location exceeds 2048 characters</xsl:message>
+          </xsl:if>
           <xsl:value-of select="normalize-space(.)"/>
           <xsl:text>&#10;</xsl:text>
         </xsl:for-each>
@@ -256,6 +369,9 @@ if ! cat > "$stylesheetFile" <<'XSL'
       <xsl:when test="local-name(/*) = 'urlset'">
         <xsl:text>urlset&#10;</xsl:text>
         <xsl:for-each select="/*[local-name() = 'urlset']/*[local-name() = 'url']/*[local-name() = 'loc']">
+          <xsl:if test="string-length(normalize-space(.)) &gt; 2048">
+            <xsl:message terminate="yes">Sitemap location exceeds 2048 characters</xsl:message>
+          </xsl:if>
           <xsl:value-of select="normalize-space(.)"/>
           <xsl:text>&#10;</xsl:text>
         </xsl:for-each>
@@ -276,26 +392,28 @@ if [ "$#" -eq 0 ]; then
   echo "Pass a Site Map URL" >&2
   exit 1
 else
-  queue=("$@")
+  queue=()
+  queueDepths=()
+  totalBytes=0
+  totalLocations=0
+  for url in "$@"; do
+    enqueueSitemap "$url" 0 "" || exit 1
+  done
   queueIndex=0
   maxJobs=5
   while [ "$queueIndex" -lt "${#queue[@]}" ]; do
     pids=()
     resultFiles=()
+    resultOrigins=()
+    resultDepths=()
     batchSize=0
     setupFailed=0
 
     while [ "$queueIndex" -lt "${#queue[@]}" ] && [ "$batchSize" -lt "$maxJobs" ]; do
       url="${queue[$queueIndex]}"
+      depth="${queueDepths[$queueIndex]}"
       queueIndex=$((queueIndex + 1))
 
-      if grep -Fqx "$url" "$seenFile" 2>/dev/null; then
-        continue
-      fi
-      if ! printf "%s\n" "$url" >> "$seenFile"; then
-        setupFailed=1
-        break
-      fi
       if ! resultFile="$(mktemp "$runDir/.urls.XXXXXX")"; then
         setupFailed=1
         break
@@ -303,6 +421,9 @@ else
       processSitemap "$url" "$resultFile" "$stylesheetFile" &
       pids+=("$!")
       resultFiles+=("$resultFile")
+      setUrlDir "$url" || exit 1
+      resultOrigins+=("$urlOrigin")
+      resultDepths+=("$depth")
       batchSize=$((batchSize + 1))
     done
 
@@ -312,11 +433,13 @@ else
       echo "Site scrape failed" >&2
       exit 1
     fi
+    resultIndex=0
     for resultFile in "${resultFiles[@]}"; do
-      if ! mergeResultFile "$resultFile"; then
+      if ! mergeResultFile "$resultFile" "${resultOrigins[$resultIndex]}" "${resultDepths[$resultIndex]}"; then
         echo "Unable to process sitemap results" >&2
         exit 1
       fi
+      resultIndex=$((resultIndex + 1))
       rm "$resultFile" || exit 1
     done
   done

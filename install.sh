@@ -42,6 +42,7 @@ function printLinuxInstructions() {
   local installCommand=""
   local packages=()
   local xsltPackage=""
+  local xmlPackage="libxml2"
 
   if [ -r /etc/os-release ]; then
     # os-release is specified as shell-compatible variable assignments.
@@ -53,6 +54,7 @@ function printLinuxInstructions() {
       echo "  sudo apt-get update"
       installCommand="sudo apt-get install"
       xsltPackage="xsltproc"
+      xmlPackage="libxml2-utils"
       ;;
     *fedora*|*rhel*|*centos*|*rocky*|*almalinux*)
       installCommand="sudo dnf install"
@@ -65,6 +67,7 @@ function printLinuxInstructions() {
     *alpine*)
       installCommand="apk add"
       xsltPackage="libxslt"
+      xmlPackage="libxml2-utils"
       ;;
     *)
       echo "  Install packages that provide: ${missingDependencies[*]}"
@@ -77,6 +80,7 @@ function printLinuxInstructions() {
       curl|gzip) packages+=("$dependency") ;;
       od) packages+=(coreutils) ;;
       xsltproc) packages+=("$xsltPackage") ;;
+      xmllint) packages+=("$xmlPackage") ;;
     esac
   done
   echo "  $installCommand ${packages[*]}"
@@ -92,6 +96,7 @@ function printMacInstructions() {
       gzip) formulas+=(gzip) ;;
       od) formulas+=(coreutils) ;;
       xsltproc) formulas+=(libxslt) ;;
+      xmllint) formulas+=(libxml2) ;;
     esac
   done
 
@@ -107,6 +112,9 @@ function printMacInstructions() {
       xsltproc)
         echo '  export PATH="$(brew --prefix libxslt)/bin:$PATH"'
         ;;
+      xmllint)
+        echo '  export PATH="$(brew --prefix libxml2)/bin:$PATH"'
+        ;;
     esac
   done
 }
@@ -116,7 +124,7 @@ function checkDependencies() {
   local os
 
   missingDependencies=()
-  for dependency in curl gzip od xsltproc; do
+  for dependency in curl gzip od xsltproc xmllint; do
     if ! command -v "$dependency" >/dev/null 2>&1; then
       missingDependencies+=("$dependency")
     fi

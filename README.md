@@ -55,6 +55,9 @@ To check for and install the latest release, run:
 sitescrape update
 ```
 
+Self-update resolves the latest published release before downloading executable code. Both the installer and CLI come from that same release tag.
+It never executes the installer from `main`. Release delivery still trusts the repository owner and GitHub; tag immutability is a repository setting.
+
 To uninstall, remove the installed executable:
 
 ```bash
@@ -68,16 +71,42 @@ rm "$HOME/.local/bin/sitescrape"
 - `gzip`
 - `od`
 - `xsltproc`
+- `xmllint`
 
-macOS normally includes these commands. On Linux, install them with your package manager. The installer lists any missing commands and suggests packages for Debian, Ubuntu, Fedora, RHEL, Arch, and Alpine.
+macOS normally includes these commands. On Linux, install them with your package manager.
+The installer lists missing commands and suggests packages for Debian, Ubuntu, Fedora, RHEL, Arch, and Alpine.
 
 ## Behavior
 
 - Accepts HTTP and HTTPS sitemap URLs.
-- Supports sitemap indexes, URL sets, XML namespaces, gzip responses, and encoded URL characters.
+- Fetches new nested sitemaps only on the parent's exact scheme, host, and port spelling.
+  URLs already approved by this run, including explicit command arguments, can be referenced by any index without another fetch.
+  Specify sitemap URLs on other origins as separate command arguments.
+- Rejects redirects, including same-origin redirects. Pass the final sitemap URL directly.
+- Disables curl URL globbing and user curl configuration.
+- Supports UTF-8 sitemap indexes and URL sets, XML namespaces, gzip responses, and encoded URL characters.
 - Does not require sitemap URLs to end in `.xml`.
 - Fetches up to five sitemaps concurrently and fetches each exact sitemap URL once per run.
 - Removes a leading `www.` from the output directory name.
 - Rejects page URLs and other documents that are not valid sitemaps.
 - Exits with a non-zero status if any sitemap cannot be fetched, parsed, or written.
 - Publishes results only after all nested sitemaps finish successfully.
+
+## Input limits and network trust
+
+Use trusted top-level URLs and DNS. Same-origin checks prevent a sitemap from choosing another origin, but do not filter resolved IP addresses.
+For untrusted sites, run in a network sandbox that blocks private, loopback, link-local, and other internal destinations, including through proxies.
+This also covers DNS rebinding. The CLI does not implement an IP-address filter.
+
+Each response and decompressed XML file is limited to 10 MiB. Downloads have a 10-second connection timeout, a 60-second total timeout,
+and abort after 15 seconds below 1 KiB/s. Each worker and its child processes have a 30-second CPU limit and a 10 MiB per-file write limit.
+XML is serialized to UTF-8 without loading external entities or implicitly decompressing another layer.
+DTDs are rejected before XSLT processing. The parsers retain their built-in XML limits.
+Input size bounds parser memory use; there is no separate memory quota.
+The per-file write cap also applies to worker diagnostics; rotate stderr logs before they reach 10 MiB.
+
+A run accepts at most 256 distinct sitemaps, 10 nested levels below each starting sitemap, 50,000 locations per document,
+100,000 non-empty locations in total, and 100 MiB of decompressed XML. URLs are limited to 2,048 bytes.
+Duplicate locations count toward location limits. Discovery deduplicates exact sitemap URLs before queueing them.
+The aggregate byte limit is checked after each batch of up to five workers, so temporary downloads can exceed it by at most one batch.
+Any limit failure leaves the previous snapshots in place.
