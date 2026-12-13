@@ -26,12 +26,16 @@ if [ "$writeOut" = '%{redirect_url}' ]; then
   [ "${TEST_INSTALL_RELEASE_API_FAIL:-0}" -ne 1 ] || exit 22
   printf '%s%s' "${TEST_INSTALL_RELEASE_PREFIX:-https://github.com/frittlechasm/sitescrape/releases/tag/}" \
     "${TEST_INSTALL_RELEASE_TAG:-v9.8.7}"
+  [ "${TEST_INSTALL_RELEASE_PARTIAL:-0}" -ne 1 ] || exit 18
   exit 0
 fi
 
 if [ "$sourceUrl" = "${TEST_INSTALL_RELEASE_API_URL:-}" ]; then
-  if [ "${TEST_INSTALL_RELEASE_API_FAIL:-0}" -eq 1 ]; then
-    exit 22
+  [ "${TEST_INSTALL_RELEASE_API_FAIL:-0}" -ne 1 ] || exit 22
+  if [ "${TEST_INSTALL_RELEASE_PARTIAL:-0}" -eq 1 ]; then
+    # The connection drops after a usable tag has already arrived.
+    printf '{"tag_name":"v9.8.7","assets":'
+    exit 18
   fi
   if [ -n "$outputFile" ]; then
     printf '{"tag_name":"%s"}\n' "${TEST_INSTALL_RELEASE_TAG:-v0.0.0}" > "$outputFile"
@@ -44,6 +48,11 @@ fi
 [ -n "$outputFile" ] || exit 1
 case "$sourceUrl" in
   */sitescrape)
+    if [ "${TEST_INSTALL_PAYLOAD_FAIL:-0}" -eq 1 ]; then
+      # A partial download can still pass bash -n.
+      printf '%s\n' '#!/bin/bash' 'echo incomplete' > "$outputFile"
+      exit 18
+    fi
     if [ -n "${TEST_INSTALL_PAYLOAD:-}" ]; then
       cp "$TEST_INSTALL_PAYLOAD" "$outputFile"
       exit $?

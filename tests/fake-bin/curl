@@ -21,72 +21,26 @@ if [ -z "$url" ] || [ -z "$TEST_FIXTURE_DIR" ] || [ -z "$TEST_STATE_DIR" ] || [ 
   exit 2
 fi
 
-function acquireLock() {
-  local attempts=0
-
-  while ! mkdir "$TEST_STATE_DIR/lock" 2>/dev/null; do
-    [ -d "$TEST_STATE_DIR" ] || return 1
-    attempts=$((attempts + 1))
-    if [ "$attempts" -ge 500 ]; then
-      echo "Timed out waiting for the fake curl lock" >&2
-      return 1
-    fi
-    sleep 0.01
-  done
-}
-
-function releaseLock() {
-  rmdir "$TEST_STATE_DIR/lock"
-}
-
 function renderFixture() {
   sed "s#__BASE_URL__#$TEST_BASE_URL#g" "$TEST_FIXTURE_DIR/$1"
 }
 
-function logCall() {
-  acquireLock || return 1
-  printf "%s\n" "$url" >> "$TEST_STATE_DIR/calls"
-  releaseLock
-}
-
-function finishSlowRequest() {
-  [ -d "$TEST_STATE_DIR" ] || return 0
-  acquireLock || return 0
-  find "$TEST_STATE_DIR/active" -type f -name "$$" -delete
-  releaseLock
-}
-
-function renderSlowSitemap() {
-  local number="$1"
-  local activeCount
-  local maxActive
-
-  acquireLock || return 1
-  : > "$TEST_STATE_DIR/active/$$"
-  activeCount="$(find "$TEST_STATE_DIR/active" -type f | wc -l | tr -d ' ')"
-  maxActive="$(sed -n '1p' "$TEST_STATE_DIR/max-active")"
-  if [ "$activeCount" -gt "$maxActive" ]; then
-    printf "%s\n" "$activeCount" > "$TEST_STATE_DIR/max-active"
-  fi
-  releaseLock
-
-  trap finishSlowRequest EXIT
-  sleep 0.5
-  printf '%s\n' "<?xml version=\"1.0\"?><urlset><url><loc>$TEST_BASE_URL/page-$number</loc></url></urlset>"
-}
-
-function renderLargeMixedSitemap() {
-  local number=1
-
-  printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?><urlset>'
-  while [ "$number" -le 600 ]; do
-    printf '  <url><loc>%s/primary-%s</loc></url>\n' "$TEST_BASE_URL" "$number"
-    printf '  <url><loc>https://%s/secondary-%s</loc></url>\n' "$TEST_SECONDARY_DOMAIN" "$number"
-    number=$((number + 1))
+# No child can finish before all five arrive. The timeout only bounds a broken run.
+function waitForChildren() {
+  local workers="$TEST_STATE_DIR/workers"
+  local start=$SECONDS
+  : > "$workers/$$" || return 1
+  while [ ! -e "$workers/timeout" ]; do
+    set -- "$workers"/[0-9]*
+    [ "$#" -lt 5 ] || return 0
+    if [ "$((SECONDS - start))" -ge 10 ]; then
+      : > "$workers/timeout"
+      break
+    fi
+    sleep 0.05
   done
-  printf '  <url><loc>%s/primary-1</loc></url>\n' "$TEST_BASE_URL"
-  printf '  <url><loc>https://%s/secondary-1</loc></url>\n' "$TEST_SECONDARY_DOMAIN"
-  printf '%s\n' '</urlset>'
+  echo "Timed out waiting for five concurrent child fetches" >&2
+  return 1
 }
 
 function respond() {
@@ -98,13 +52,24 @@ case "${path%%\?*}" in
   /flat) renderFixture flat.xml ;;
   /index) renderFixture nested-index.xml ;;
   /child) renderFixture child.xml ;;
-  /namespace-gzip) renderFixture namespace-image.xml | gzip -c ;;
   /batch-index) renderFixture batch-index.xml ;;
-  /large-mixed) renderLargeMixedSitemap ;;
+  /slow-[1-6]) printf '<urlset><url><loc>%s/page-%s</loc></url></urlset>\n' "$TEST_BASE_URL" "${path#/slow-}" ;;
+  /namespace-gzip) renderFixture namespace-image.xml | gzip -c ;;
+  /large-mixed)
+    awk -v base="$TEST_BASE_URL" -v other="https://$TEST_SECONDARY_DOMAIN" 'BEGIN {
+      print "<urlset>"
+      for (i=0; i<=600; i++) {
+        n=i%600+1
+        printf "<url><loc>%s/primary-%d</loc></url>\n", base, n
+        printf "<url><loc>%s/secondary-%d</loc></url>\n", other, n
+      }
+      print "</urlset>"
+    }'
+    ;;
   /unsafe-page) printf '%s\n' "<?xml version=\"1.0\"?><urlset><url><loc>$TEST_BASE_URL/replacement</loc></url><url><loc>https://fixture-user@${TEST_BASE_URL#*://}/private</loc></url></urlset>" ;;
-  /slow-[1-6]) renderSlowSitemap "${path#/slow-}" ;;
   /empty) renderFixture empty.xml ;;
   /doctype) renderFixture unsafe-doctype.xml ;;
+  /incomplete-doctype) printf '<!DOCTYPE urlset [' ;;
   /ebcdic-doctype) cat "$TEST_FIXTURE_DIR/unsafe-doctype-ibm037.xml" ;;
   /utf7-doctype) cat "$TEST_FIXTURE_DIR/unsafe-doctype-utf7.xml" ;;
   /utf7-padded-doctype)
@@ -118,6 +83,7 @@ case "${path%%\?*}" in
   /html) printf '%s\n' '<html><body>not a sitemap</body></html>' ;;
   /corrupt-gzip) printf '\037\213\010\000' ;;
   /utf16) printf '\377\376<\000?\000x\000' ;;
+  /utf16-valid) printf '\377\376<\000u\000r\000l\000s\000e\000t\000/\000>\000' ;;
   /failure) exit 22 ;;
   /nested-destination)
     printf '<sitemapindex><sitemap><loc>%s</loc></sitemap></sitemapindex>\n' "$TEST_NESTED_URL"
@@ -140,6 +106,7 @@ case "${path%%\?*}" in
       print "</sitemapindex>"
     }'
     ;;
+  /deep-4) renderFixture empty.xml ;;
   /deep-*)
     printf '<sitemapindex><sitemap><loc>%s/deep-%s</loc></sitemap></sitemapindex>\n' \
       "$TEST_BASE_URL" "$((${path#/deep-} + 1))"
@@ -154,6 +121,12 @@ case "${path%%\?*}" in
   /long-location)
     printf '<urlset><url><loc>%s/%02049d</loc></url></urlset>\n' "$TEST_BASE_URL" 0
     ;;
+  /long-bytes)
+    # Under 2048 characters, over 2048 UTF-8 bytes.
+    printf '<urlset><url><loc>%s/' "$TEST_BASE_URL"
+    awk 'BEGIN { for (i=0; i<1024; i++) printf "é" }'
+    printf '</loc></url></urlset>\n'
+    ;;
   *)
     echo "No fake curl response for $url" >&2
     exit 22
@@ -161,7 +134,23 @@ case "${path%%\?*}" in
 esac
 }
 
-logCall || exit 1
+printf '%s\n' "$url" >> "$TEST_STATE_DIR/calls" || exit 1
+if [ -d "$TEST_STATE_DIR/workers" ]; then
+  case "$url" in
+    */slow-[1-5])
+      waitForChildren || exit 1
+      trap ': > "$TEST_STATE_DIR/workers/done-$$"' EXIT
+      ;;
+    */slow-6)
+      # The sixth child belongs to the next batch.
+      set -- "$TEST_STATE_DIR"/workers/done-*
+      if [ "$#" -ne 5 ]; then
+        echo "Sixth child started before the first five finished" >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
 case "$url" in */redirect) httpStatus=302 ;; esac
 if [ -n "$outputFile" ]; then
   respond > "$outputFile" || exit 1
