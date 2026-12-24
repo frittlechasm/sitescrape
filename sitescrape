@@ -119,6 +119,8 @@ function publishSnapshots() {
 }
 
 # Set the caller's urlDir without spawning a subshell for each page URL.
+# mergeResultFile vets one short page URL per authority: for HTTP(S) URLs, keep the verdict and
+# urlDir a function of the length and authority alone, or update its awk passes to match.
 function setUrlDir() {
   local url="$1"
   local authority
@@ -190,12 +192,17 @@ function enqueueSitemap() {
 function mergeResultFile() {
   local documentType
   local documentBytes
+  local locationCount
   local parentOrigin="$2"
   local depth="$3"
   local url
   local urlDir
   local urlOrigin
-  local outputDir
+  local checkUrls
+
+  # Count nonblank lines after the byte count and document type headers.
+  locationCount="$(LC_ALL=C grep -c . "$1")" || return 1
+  locationCount=$((locationCount - 2))
 
   {
     IFS= read -r documentBytes || return 1
@@ -205,30 +212,63 @@ function mergeResultFile() {
       return 1
     fi
     IFS= read -r documentType || return 1
+    totalLocations=$((totalLocations + locationCount))
+    if [ "$totalLocations" -gt "$maxLocations" ]; then
+      echo "Total location limit exceeded" >&2
+      return 1
+    fi
     case "$documentType" in
-      sitemapindex|urlset) ;;
+      sitemapindex)
+        while IFS= read -r url; do
+          [ -z "$url" ] && continue
+          enqueueSitemap "$url" "$((depth + 1))" "$parentOrigin" || return 1
+        done
+        return 0
+        ;;
+      urlset) ;;
       *) return 1 ;;
     esac
+  } < "$1" || return 1
 
-    while IFS= read -r url; do
-      [ -z "$url" ] && continue
-      totalLocations=$((totalLocations + 1))
-      if [ "$totalLocations" -gt "$maxLocations" ]; then
-        echo "Total location limit exceeded" >&2
-        return 1
-      fi
-      if [ "$documentType" = "sitemapindex" ]; then
-        enqueueSitemap "$url" "$((depth + 1))" "$parentOrigin" || return 1
-      else
-        setUrlDir "$url" || return 1
-        outputDir="$runDir/$urlDir"
-        if [ ! -d "$outputDir" ]; then
-          mkdir -p "$outputDir" || return 1
-        fi
-        printf "%s\n" "$url" >> "$outputDir/urls.txt" || return 1
-      fi
-    done
-  } < "$1"
+  # For short HTTP(S) URLs, setUrlDir's verdict and urlDir depend only on the authority, so it
+  # vets every other URL and the first URL of each authority. awk only selects candidates and
+  # never judges a host. Some awks count characters, not bytes: 512 characters of UTF-8 cannot
+  # exceed setUrlDir's 2048-byte limit, so anything longer goes to setUrlDir.
+  checkUrls="$(LC_ALL=C awk '
+    NR <= 2 || $0 == "" { next }
+    {
+      authority = $0
+      if (!sub("^https?://", "", authority) || length($0) > 512) { print; next }
+      sub("[/?#].*", "", authority)
+      if (!(authority in seen)) print
+      seen[authority] = 1
+    }' "$1")" || return 1
+  [ -n "$checkUrls" ] || return 0
+  while IFS= read -r url; do
+    setUrlDir "$url" || return 1
+    if [ ! -d "$runDir/$urlDir" ]; then
+      mkdir -p "$runDir/$urlDir" || return 1
+    fi
+  done <<< "$checkUrls" || return 1
+
+  # Close each file before opening the next: paths that alias on case-insensitive filesystems
+  # keep URL order, and sitemaps with many hosts stay within open-file limits. gawk before 5.2
+  # reports a failed flush only through close(), so check it.
+  LC_ALL=C awk -v runDir="$runDir" '
+    NR <= 2 || $0 == "" { next }
+    {
+      urlDir = $0
+      sub("^https?://", "", urlDir)
+      sub("[/?#].*", "", urlDir)
+      sub("^www[.]", "", urlDir)
+      file = runDir "/" urlDir "/urls.txt"
+      if (file != openFile) {
+        if (openFile != "" && close(openFile) != 0) exit 1
+        openFile = file
+      }
+      print >> file
+    }
+    END { if (openFile != "" && close(openFile) != 0) exit 1 }' "$1"
 }
 
 # Fetch a sitemap and write its document type and locations to a result file.
@@ -320,7 +360,7 @@ if [ "${1:-}" = "update" ]; then
   exit $?
 fi
 
-for dependency in curl gzip od xsltproc xmllint; do
+for dependency in curl gzip od xsltproc xmllint awk; do
   if ! command -v "$dependency" >/dev/null 2>&1; then
     echo "Missing required command: $dependency" >&2
     exit 1

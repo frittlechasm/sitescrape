@@ -289,7 +289,8 @@ function testRejectedInputsPreserveSnapshot() {
   assertEqual 0 "$CLI_STATUS" "seed snapshot status" || return 1
   cp "$TEST_OUTPUT_DIR/urls.txt" "$TEST_STATE_DIR/previous" || return 1
 
-  for path in unsafe-page corrupt-gzip doctype incomplete-doctype ebcdic-doctype utf7-doctype utf7-padded-doctype \
+  # unsafe-scheme-page reuses an already accepted host, so its scheme must still be checked.
+  for path in unsafe-page unsafe-scheme-page corrupt-gzip doctype incomplete-doctype ebcdic-doctype utf7-doctype utf7-padded-doctype \
     utf16 utf16-valid malformed html; do
     runCli "$TEST_BASE_URL/$path"
     assertNotEqual 0 "$CLI_STATUS" "$path status" || return 1
@@ -530,12 +531,12 @@ function testMissingDependencies() {
 
   PATH="$dependencyBin" runCommand /bin/bash "$repoDir/install.sh" --source "$repoDir/sitescrape" --bin-dir "$TEST_STATE_DIR/bin"
   assertNotEqual 0 "$CLI_STATUS" "installer dependency status" || return 1
-  assertContains "Missing required commands: curl xsltproc xmllint" "$TEST_STATE_DIR/stderr" || return 1
+  assertContains "Missing required commands: curl xsltproc xmllint awk" "$TEST_STATE_DIR/stderr" || return 1
   assertContains "Install the missing dependencies" "$TEST_STATE_DIR/stderr" || return 1
   assertNoFile "$TEST_STATE_DIR/bin/sitescrape" || return 1
 
   ln -s "$fakeBin/curl" "$dependencyBin/curl" || return 1
-  for dependency in xsltproc xmllint; do
+  for dependency in xsltproc xmllint awk; do
     PATH="$dependencyBin" runCommand "$TEST_CLI" "$TEST_BASE_URL/flat"
     assertNotEqual 0 "$CLI_STATUS" "CLI missing $dependency" || return 1
     assertContains "Missing required command: $dependency" "$TEST_STATE_DIR/stderr" || return 1

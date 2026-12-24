@@ -81,6 +81,7 @@ function printLinuxInstructions() {
       od) packages+=(coreutils) ;;
       xsltproc) packages+=("$xsltPackage") ;;
       xmllint) packages+=("$xmlPackage") ;;
+      awk) packages+=(gawk) ;;
     esac
   done
   echo "  $installCommand ${packages[*]}"
@@ -97,6 +98,7 @@ function printMacInstructions() {
       od) formulas+=(coreutils) ;;
       xsltproc) formulas+=(libxslt) ;;
       xmllint) formulas+=(libxml2) ;;
+      awk) formulas+=(gawk) ;;
     esac
   done
 
@@ -115,6 +117,9 @@ function printMacInstructions() {
       xmllint)
         echo '  export PATH="$(brew --prefix libxml2)/bin:$PATH"'
         ;;
+      awk)
+        echo '  export PATH="$(brew --prefix gawk)/libexec/gnubin:$PATH"'
+        ;;
     esac
   done
 }
@@ -124,7 +129,7 @@ function checkDependencies() {
   local os
 
   missingDependencies=()
-  for dependency in curl gzip od xsltproc xmllint; do
+  for dependency in curl gzip od xsltproc xmllint awk; do
     if ! command -v "$dependency" >/dev/null 2>&1; then
       missingDependencies+=("$dependency")
     fi

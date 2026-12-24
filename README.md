@@ -67,6 +67,7 @@ rm "$HOME/.local/bin/sitescrape"
 ## Requirements
 
 - Bash 3.2 or newer
+- `awk`. On Alpine, install `gawk`: BusyBox awk ignores write errors, so a full disk could publish incomplete results.
 - `curl`
 - `gzip`
 - `od`

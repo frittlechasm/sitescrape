@@ -67,6 +67,7 @@ case "${path%%\?*}" in
     }'
     ;;
   /unsafe-page) printf '%s\n' "<?xml version=\"1.0\"?><urlset><url><loc>$TEST_BASE_URL/replacement</loc></url><url><loc>https://fixture-user@${TEST_BASE_URL#*://}/private</loc></url></urlset>" ;;
+  /unsafe-scheme-page) printf '<urlset><url><loc>%s/replacement</loc></url><url><loc>%s/private</loc></url></urlset>\n' "$TEST_BASE_URL" "${TEST_BASE_URL#*://}" ;;
   /empty) renderFixture empty.xml ;;
   /doctype) renderFixture unsafe-doctype.xml ;;
   /incomplete-doctype) printf '<!DOCTYPE urlset [' ;;
@@ -122,8 +123,8 @@ case "${path%%\?*}" in
     printf '<urlset><url><loc>%s/%02049d</loc></url></urlset>\n' "$TEST_BASE_URL" 0
     ;;
   /long-bytes)
-    # Under 2048 characters, over 2048 UTF-8 bytes.
-    printf '<urlset><url><loc>%s/' "$TEST_BASE_URL"
+    # Under 2048 characters, over 2048 UTF-8 bytes, on a host the first URL already vetted.
+    printf '<urlset><url><loc>%s/short</loc></url><url><loc>%s/' "$TEST_BASE_URL" "$TEST_BASE_URL"
     awk 'BEGIN { for (i=0; i<1024; i++) printf "é" }'
     printf '</loc></url></urlset>\n'
     ;;
